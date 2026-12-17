@@ -394,8 +394,10 @@ async def test_terminal_cancel_row_does_not_report_active_cancellation_win(store
 
 
 @pytest.mark.anyio
-async def test_owned_status_success_cannot_bypass_durable_cancel(store):
+@pytest.mark.parametrize("status", ["success", "waiting_for_input"])
+@pytest.mark.parametrize("action", ["interrupt", "rollback"])
+async def test_owned_status_cannot_bypass_durable_cancel(store, status, action):
     await put(store)
-    assert await store.request_cancel("run", action="interrupt") == "interrupt"
-    assert await store.update_status("run", "success", owner_worker_id="owner") is False
+    assert await store.request_cancel("run", action=action) == action
+    assert await store.update_status("run", status, owner_worker_id="owner") is False
     assert (await store.get("run"))["status"] == "running"

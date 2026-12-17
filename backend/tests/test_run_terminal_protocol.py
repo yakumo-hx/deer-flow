@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Annotated, TypedDict
@@ -21,6 +22,7 @@ from langchain_core.messages import AnyMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -33,7 +35,7 @@ from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.run.sql import RunRepository
 from deerflow.runtime.events.store.db import DbRunEventStore
 from deerflow.runtime.journal import RunJournal
-from deerflow.runtime.runs.manager import CancelOutcome, RunManager
+from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, RunManager
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.runtime.runs.worker import RunContext, run_agent
 from deerflow.runtime.stream_bridge import MemoryStreamBridge
@@ -318,6 +320,192 @@ async def test_rollback_intermediate_ack_waits_for_restoration_and_final_error(r
     assert run.manager._has_final_terminal_ack(run.record)
     assert run.record.terminal_commit_proof.status == RunStatus.error
     assert (await runtime.runs.get(run.record.run_id, user_id=run.record.user_id))["status"] == "error"
+    confirmed_terminal(await terminal_events(runtime, run.record), run.record, "error")
+
+
+@asynccontextmanager
+async def parked_turn(runtime, monkeypatch, *, stage="success", edit=False, heartbeat=True, gate=None):
+    """Park a real turn after writing its input, normally at the delivery receipt."""
+    saver = InMemorySaver()
+
+    async def work(_state):
+        if stage == "waiting_for_input":
+            interrupt("Continue?")
+        if stage == "error":
+            raise RuntimeError("graph failed")
+        return {"messages": []}
+
+    builder = StateGraph(RollbackState)
+    builder.add_node("work", work)
+    builder.add_edge(START, "work")
+    builder.add_edge("work", END)
+    graph = builder.compile(checkpointer=saver)
+
+    async def seed(record):
+        if edit:
+            record.metadata["replay_kind"] = "edit"
+        await graph.aupdate_state({"configurable": {"thread_id": record.thread_id}}, {"messages": [HumanMessage(content="original", id="before")]}, as_node="work")
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    target, method = gate or (worker_module, "_persist_delivery_receipt")
+    original = getattr(target, method)
+
+    async def parked(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, parked)
+    run = await runtime.start(agent=graph, checkpointer=saver, before_start=seed, graph_input={"messages": [HumanMessage(content="abandoned", id="during")]}, heartbeat_enabled=heartbeat)
+    run.saver = saver
+
+    async def messages():
+        snapshot = await graph.aget_state({"configurable": {"thread_id": run.record.thread_id}})
+        return [m.id for m in snapshot.values["messages"]]
+
+    run.messages = messages
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=15)
+        if gate is None:
+            assert await messages() == ["before", "during"]
+        assert (await runtime.runs.get(run.record.run_id))["status"] == "running"
+        yield run
+    finally:
+        release.set()
+        await settled(run.task, allow_cancelled=True)
+
+
+async def assert_cancelled_turn(runtime, run, action, *, restored, error):
+    record = run.record
+    status = "error" if action == "rollback" else "interrupted"
+    row = await runtime.runs.get(record.run_id)
+    assert (row["status"], row["cancel_action"], row["error"]) == (status, action, error)
+    assert (record.status.value, record.error) == (status, error)
+    assert not record.ownership_lost and not record.rollback_finalization_pending
+    assert await run.messages() == (["before"] if restored else ["before", "during"])
+    confirmed_terminal(await terminal_events(runtime, record), record, status)
+    stream = run.bridge._streams[record.run_id]
+    assert stream.ended
+    return stream.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [False, True])
+@pytest.mark.parametrize("action", ["interrupt", "rollback"])
+async def test_deferred_replacement_signals_staged_success(runtime, monkeypatch, heartbeat, action):
+    async with parked_turn(runtime, monkeypatch, heartbeat=heartbeat) as run:
+        assert run.record.status == RunStatus.success
+        with pytest.raises(ConflictError):
+            await run.manager.create_or_reject(run.record.thread_id, multitask_strategy="reject")
+        replacement = await run.manager.create_or_reject(run.record.thread_id, multitask_strategy=action)
+        assert replacement.status == RunStatus.pending
+        assert run.record.abort_event.is_set() and run.record.finalizing
+    await assert_cancelled_turn(runtime, run, action, restored=action == "rollback", error="Rolled back by user" if action == "rollback" else "Cancelled by newer run")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage,edit", [("error", False), ("waiting_for_input", False), ("waiting_for_input", True)])
+@pytest.mark.parametrize("action", ["interrupt", "rollback"])
+async def test_deferred_heartbeat_cancel_finishes_pause_or_error(runtime, monkeypatch, stage, edit, action):
+    async with parked_turn(runtime, monkeypatch, stage=stage, edit=edit) as run:
+        assert run.record.status.value == stage
+        assert await runtime.runs.request_cancel(run.record.run_id, action=action) == action
+        await run.manager._renew_leases()
+        assert run.record.abort_event.is_set()
+    frames = await assert_cancelled_turn(runtime, run, action, restored=edit or action == "rollback", error="Rolled back by user" if action == "rollback" else None)
+    assert not any(frame.event == "error" for frame in frames)
+    if edit:
+        values = [frame.data for frame in frames if frame.event == "values"]
+        assert [message["id"] for message in values[-1]["messages"]] == ["before"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat", [False, True])
+@pytest.mark.parametrize("stage", ["success", "error"])
+@pytest.mark.parametrize("action", ["interrupt", "rollback"])
+async def test_deferred_owner_cancel_during_receipt_or_exception_cleanup(runtime, monkeypatch, heartbeat, stage, action):
+    from deerflow.sandbox import lease
+
+    gate = (lease, "cancel_sandbox_execution_lease_async") if stage == "error" else None
+    async with parked_turn(runtime, monkeypatch, stage=stage, heartbeat=heartbeat, gate=gate) as run:
+        assert run.record.status == (RunStatus.running if gate else RunStatus.success)
+        assert await run.manager.cancel_with_reason(run.record.run_id, action=action) == CancelOutcome.cancelled
+        if action == "rollback":
+            assert await run.manager.cancel(run.record.run_id, action="rollback") == CancelOutcome.cancelled
+            assert (await runtime.runs.get(run.record.run_id))["status"] == "running"
+            if heartbeat:
+                with pytest.raises(ConflictError):
+                    await recovery_manager(runtime).create_or_reject(run.record.thread_id, multitask_strategy="reject")
+        else:
+            assert await run.manager.cancel(run.record.run_id, action="rollback") == CancelOutcome.not_cancellable
+            if heartbeat:
+                assert await recovery_manager(runtime).cancel(run.record.run_id, action="rollback") == CancelOutcome.not_cancellable
+    await assert_cancelled_turn(runtime, run, action, restored=action == "rollback", error="Rolled back by user" if action == "rollback" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_response", [False, True])
+@pytest.mark.parametrize("stage", ["waiting_for_input", "error"])
+@pytest.mark.parametrize("action", ["interrupt", "rollback"])
+async def test_deferred_replacement_wins_during_terminal_cas(runtime, monkeypatch, lose_response, stage, action):
+    finalize = runtime.runs.finalize_if_not_cancelled
+
+    async def cas(*args, **kwargs):
+        result = await finalize(*args, **kwargs)
+        if lose_response:
+            raise RuntimeError("lost CAS response")
+        return result
+
+    monkeypatch.setattr(runtime.runs, "finalize_if_not_cancelled", cas)
+    async with parked_turn(runtime, monkeypatch, stage=stage, gate=(runtime.runs, "finalize_if_not_cancelled")) as run:
+        await run.manager.create_or_reject(run.record.thread_id, multitask_strategy=action)
+    await assert_cancelled_turn(runtime, run, action, restored=action == "rollback", error="Rolled back by user" if action == "rollback" else "Cancelled by newer run")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures,edit", [(1, False), (2, False), (2, True)])
+async def test_deferred_rollback_retries_once_before_terminal_commit(runtime, monkeypatch, failures, edit):
+    attempts = []
+    async with parked_turn(runtime, monkeypatch, stage="waiting_for_input", edit=edit) as run:
+        write = run.saver.aput
+
+        async def fail_restore(*args, **kwargs):
+            attempts.append((await runtime.runs.get(run.record.run_id))["status"])
+            if len(attempts) <= failures:
+                raise OSError("checkpoint unavailable")
+            return await write(*args, **kwargs)
+
+        monkeypatch.setattr(run.saver, "aput", fail_restore)
+        assert await runtime.runs.request_cancel(run.record.run_id, action="rollback") == "rollback"
+        await run.manager._renew_leases()
+    assert attempts == ["running", "running"]
+    error = "Rolled back by user" if failures == 1 else "Checkpoint restore failed after rollback"
+    frames = await assert_cancelled_turn(runtime, run, "rollback", restored=failures == 1, error=error)
+    assert [frame.data["message"] for frame in frames if frame.event == "error"] == ([] if failures == 1 else [error])
+
+
+@pytest.mark.asyncio
+async def test_deferred_edit_receipt_failure_restores_before_releasing_slot(runtime, monkeypatch):
+    path = "/mnt/user-data/outputs/report.md"
+
+    async def produced(*args, **kwargs):
+        return [path]
+
+    async def goal(**kwargs):
+        kwargs["participation_callback"]({"status": "active"})
+
+    async def failed_receipt(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(worker_module, "_produced_output_paths", produced)
+    monkeypatch.setattr(worker_module, "_prepare_goal_continuation_input", goal)
+    monkeypatch.setattr(RunJournal, "get_delivery_content", lambda self: {"by_tool": {"present_files": [path]}})
+    monkeypatch.setattr(worker_module, "_persist_delivery_receipt", failed_receipt)
+    async with parked_turn(runtime, monkeypatch, edit=True, gate=(runtime.runs, "finalize_if_not_cancelled")) as run:
+        assert run.record.error == worker_module._DELIVERY_RECEIPT_FAILED_ERROR
+        assert await run.messages() == ["before"]
+        with pytest.raises(ConflictError):
+            await recovery_manager(runtime).create_or_reject(run.record.thread_id, multitask_strategy="reject")
     confirmed_terminal(await terminal_events(runtime, run.record), run.record, "error")
 
 
