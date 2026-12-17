@@ -6,6 +6,8 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from deerflow.utils.file_lock import retry_until_locked
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows
@@ -29,14 +31,14 @@ def locked_history_file(fd: int, *, shared: bool = False) -> Iterator[None]:
     """
     if fcntl is not None:
         fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-    else:  # pragma: no cover - Windows
+    else:
         os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        retry_until_locked(lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1))
     try:
         yield
     finally:
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_UN)
-        else:  # pragma: no cover - Windows
+        else:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)

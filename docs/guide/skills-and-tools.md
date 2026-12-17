@@ -300,6 +300,10 @@ and other runs.
 
 Custom skill history preserves Unicode line separators inside saved content and metadata, keeping those revisions readable for history inspection and rollback. Malformed JSON history records are still rejected. Each record is appended whole under the history file's lock, so concurrent edits from the agent, the skill API or several Gateway workers cannot join two records on one line. History reads take the same lock, so they never see a record that is still being written.
 
+On Windows, custom skill mutations and history reads and writes wait until the
+other process releases the lock, even when an edit takes more than ten seconds.
+History readers share a lock on POSIX and take an exclusive lock on Windows.
+
 The bundled `github-deep-research` API client also works without `requests`, using
 Python's standard-library HTTP client. Its fallback preserves spaces, Unicode, and
 reserved characters in search queries and label filters.

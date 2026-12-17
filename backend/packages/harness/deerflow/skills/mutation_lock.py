@@ -28,6 +28,7 @@ from pathlib import Path
 
 from deerflow.skills.storage.skill_storage import SkillStorage
 from deerflow.skills.types import SkillCategory
+from deerflow.utils.file_lock import retry_until_locked
 
 try:
     import fcntl
@@ -88,14 +89,14 @@ def custom_skill_mutation(storage: SkillStorage) -> Iterator[None]:
         with lock_path.open("a", encoding="utf-8") as lock_file:
             if fcntl is not None:
                 fcntl.flock(lock_file, fcntl.LOCK_EX)
-            else:  # pragma: no cover - Windows
+            else:
                 lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                retry_until_locked(lambda: msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1))
             try:
                 yield
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_file, fcntl.LOCK_UN)
-                else:  # pragma: no cover - Windows
+                else:
                     lock_file.seek(0)
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)

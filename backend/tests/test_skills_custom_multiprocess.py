@@ -5,6 +5,7 @@ skills, so each pair must serialize, not only two routes.
 """
 
 import asyncio
+import errno
 import json
 import multiprocessing
 import os
@@ -15,6 +16,38 @@ import pytest
 
 def _content(description: str) -> str:
     return f"---\nname: demo-skill\ndescription: {description}\n---\n\n# Demo\n"
+
+
+@pytest.mark.parametrize("kind", ["mutation", "history-write", "history-read"])
+def test_windows_skill_locks_wait_for_peer_release(tmp_path, monkeypatch, kind):
+    """Exercise the Windows path on every host, including POSIX CI."""
+    from deerflow.skills import history_lock, mutation_lock
+
+    api = SimpleNamespace(LK_UNLCK=0, LK_LOCK=1, LK_NBLCK=2)
+    calls = []
+
+    def locking(fd, mode, size):
+        calls.append((mode, os.lseek(fd, 0, os.SEEK_CUR), size))
+        # The peer outlives LK_LOCK's retry limit, then releases the byte.
+        if len(calls) == 1:
+            raise OSError(errno.EDEADLK, "Lock contended")
+
+    api.locking = locking
+    module = mutation_lock if kind == "mutation" else history_lock
+    monkeypatch.setattr(module, "fcntl", None)
+    monkeypatch.setattr(module, "msvcrt", api, raising=False)
+    if kind == "mutation":
+        storage = SimpleNamespace(get_user_custom_root=lambda: tmp_path / "custom")
+        with mutation_lock.custom_skill_mutation(storage):
+            assert len(calls) == 2
+    else:
+        with (tmp_path / "history.jsonl").open("a+b") as history:
+            history.seek(5)
+            with history_lock.locked_history_file(history.fileno(), shared=kind == "history-read"):
+                assert len(calls) == 2
+                history.seek(8)
+
+    assert calls == [(api.LK_NBLCK, 0, 1), (api.LK_NBLCK, 0, 1), (api.LK_UNLCK, 0, 1)]
 
 
 def _observe_peer_lock(patch, progress):
