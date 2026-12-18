@@ -420,6 +420,22 @@ async def test_deferred_heartbeat_cancel_finishes_pause_or_error(runtime, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["interrupt", "rollback"])
+async def test_storeless_replacement_reaches_exception_cleanup(action):
+    """The worker, not admission, applies the action while cleanup is finishing."""
+    manager, release = RunManager(), asyncio.Event()
+    record = await manager.create_or_reject("storeless-thread")
+    await manager.set_status(record.run_id, RunStatus.running)
+    record.task = asyncio.create_task(release.wait())
+    record.terminal_commit_pending = True
+    await manager.set_finalizing(record.run_id, True)
+    await manager.create_or_reject(record.thread_id, multitask_strategy=action)
+    assert await manager.set_status_if_not_cancelled(record.run_id, RunStatus.error, error="graph failed") == action
+    release.set()
+    assert await record.task is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("heartbeat", [False, True])
 @pytest.mark.parametrize("stage", ["success", "error"])
 @pytest.mark.parametrize("action", ["interrupt", "rollback"])

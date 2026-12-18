@@ -2704,7 +2704,9 @@ class RunManager:
 
                 # 1) Local inflight check (same-worker guard; cross-worker is the
                 #    store's partial unique index below).
-                local_inflight = [r for r in self._thread_records_locked(thread_id) if r.status in (RunStatus.pending, RunStatus.running) or r.finalizing or (not r.ownership_lost and self._awaits_terminal_commit(r))]
+                local_inflight = [
+                    r for r in self._thread_records_locked(thread_id) if r.status in (RunStatus.pending, RunStatus.running) or r.finalizing or r.scheduled_goal_cleanup_pending or (not r.ownership_lost and self._awaits_terminal_commit(r))
+                ]
 
                 if any(r.scheduled_goal_cleanup_pending for r in local_inflight):
                     raise ConflictError(f"Thread {thread_id} has a scheduled goal awaiting finalization")
@@ -2846,6 +2848,11 @@ class RunManager:
                 if self._store is None and multitask_strategy in ("interrupt", "rollback"):
                     for r in local_inflight:
                         if r.finalizing:
+                            if r.terminal_commit_pending and not r.abort_event.is_set():
+                                # Exception cleanup has not committed yet. Its
+                                # worker applies the action before the outcome.
+                                r.abort_action = multitask_strategy
+                                r.abort_event.set()
                             continue
                         r.abort_action = multitask_strategy
                         r.abort_event.set()
