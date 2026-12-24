@@ -568,6 +568,8 @@ The read-before-write gate ties each read mark to that `read_file` call's result
 
 `write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
 
+By default, `write_file` limits each overwrite to 80 KiB of UTF-8 text. If the size check cannot encode the text, the tool returns a write error and leaves the file unchanged. Set `DEERFLOW_WRITE_FILE_MAX_BYTES` to change the limit or to `0` to disable the check. Appends skip this check.
+
 Use one `str_replace` call with `edits` to make several changes to an existing file.
 
 ```json
